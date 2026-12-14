@@ -107,8 +107,24 @@ def load_state() -> dict[str, Any]:
         data = {}
     data.setdefault("conflicts", {})
     data.setdefault("errors", {})
+    data.setdefault("actions_disabled_forks", [])
     data.setdefault("last_keepalive", "")
     return data
+
+
+def disable_fork_actions(token: str, full_name: str, log_name: str) -> bool:
+    status, body = gh_request(
+        "PUT",
+        f"{GITHUB_API}/repos/{full_name}/actions/permissions",
+        token,
+        {"enabled": False},
+    )
+    if status in (200, 204):
+        print(f"ACTIONS_DISABLED {log_name}")
+        return True
+    msg = str(body.get("message", f"HTTP {status}"))[:160]
+    print(f"ACTIONS_DISABLE_ERROR {log_name}: HTTP {status} - {msg}")
+    return False
 
 
 def save_state(state: dict[str, Any]) -> None:
@@ -192,6 +208,10 @@ def main() -> int:
 
     state = load_state()
     old_state_snapshot = json.dumps(state, sort_keys=True)
+    self_repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    known_forks: set[str] = set(state.get("actions_disabled_forks", []))
+    all_non_archived_forks: set[str] = set()
+    actions_disabled_now = 0
 
     forks = fetch_all_forks(gh_token)
     updated: list[dict[str, str]] = []
@@ -205,11 +225,20 @@ def main() -> int:
 
     for node in forks:
         full_name = node["nameWithOwner"]
+        if self_repo and full_name == self_repo:
+            continue
         is_private = bool(node.get("isPrivate"))
         log_name = "[private-fork]" if is_private else full_name
         parent = node.get("parent")
         fork_ref = node.get("defaultBranchRef")
         parent_ref = parent.get("defaultBranchRef") if parent else None
+
+        if not node.get("isArchived"):
+            all_non_archived_forks.add(full_name)
+            if full_name not in known_forks:
+                if disable_fork_actions(gh_token, full_name, log_name):
+                    known_forks.add(full_name)
+                    actions_disabled_now += 1
 
         if node.get("isArchived") or not parent or not fork_ref or not parent_ref:
             skipped_count += 1
@@ -274,6 +303,7 @@ def main() -> int:
     for stale in list(state["errors"]):
         if stale not in active_repos:
             del state["errors"][stale]
+    state["actions_disabled_forks"] = sorted(known_forks & all_non_archived_forks)
 
     # Monthly keepalive to prevent GitHub Actions 60-day schedule auto-disable
     last_commit_epoch = int(os.environ.get("LAST_COMMIT_EPOCH", "0") or "0")
@@ -289,7 +319,8 @@ def main() -> int:
     print(
         f"Riepilogo: totali={len(forks)}, allineate={in_sync_count}, "
         f"avanti_solo_fork={ahead_only_count}, aggiornate={len(updated)}, "
-        f"conflitti_nuovi={len(new_conflicts)}, saltate={skipped_count}, errori={len(new_errors)}"
+        f"conflitti_nuovi={len(new_conflicts)}, actions_disabilitate={actions_disabled_now}, "
+        f"saltate={skipped_count}, errori={len(new_errors)}"
     )
 
     if updated or new_conflicts or resolved_conflicts or new_errors:
